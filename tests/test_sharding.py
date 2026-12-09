@@ -8,8 +8,10 @@ from pathlib import Path
 import pytest
 
 import rhinotape
+from rhinotape.cassette import Cassette
 from rhinotape.cli import main as cli_main
 from rhinotape.mock import CassetteBuilder
+from rhinotape.models import CorruptCassetteError
 from rhinotape.sharding import (
     plan_suite_shards,
     render_github_shard_matrix,
@@ -136,3 +138,43 @@ def test_sharding_public_exports() -> None:
         "select_shard_files",
     ):
         assert sym in rhinotape.__all__
+
+
+def test_byte_selection_never_loads_cassettes_and_preserves_sort_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = tmp_path / "source.tape.json"
+    second = tmp_path / "nested" / "second.tape.json"
+    second.parent.mkdir()
+    CassetteBuilder(first).add_openai_chat("test", reply="ok", latency_ms=500.0).save()
+    second.write_bytes(first.read_bytes())
+
+    full = plan_suite_shards(tmp_path, total_shards=2, weight_by="bytes")
+    assert [shard.files for shard in full.shards] == [
+        ["nested/second.tape.json"],
+        ["source.tape.json"],
+    ]
+    assert [shard.interaction_count for shard in full.shards] == [1, 1]
+    assert [shard.estimated_latency_ms for shard in full.shards] == [500.0, 500.0]
+
+    def unexpected_load(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("byte path selection loaded a cassette")
+
+    monkeypatch.setattr(Cassette, "load", unexpected_load)
+    assert select_shard_files(tmp_path, "1/2", weight_by=" BYTES ") == [second]
+    assert select_shard_files(tmp_path, "2/2", weight_by="bytes") == [first]
+    assert (
+        cli_main(
+            ["shard", str(tmp_path), "--select", "1/2", "--weight-by", "bytes", "--paths-only"]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == str(second)
+
+
+def test_byte_selection_rejects_cassette_named_directory(tmp_path: Path) -> None:
+    (tmp_path / "directory.tape.json").mkdir()
+    with pytest.raises(CorruptCassetteError):
+        plan_suite_shards(tmp_path, total_shards=1, weight_by="bytes")
+    with pytest.raises(CorruptCassetteError):
+        select_shard_files(tmp_path, "1/1", weight_by="bytes")
