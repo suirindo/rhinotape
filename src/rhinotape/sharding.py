@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from rhinotape.cassette import Cassette, iter_cassette_files
-from rhinotape.models import TapeNotFoundError
+from rhinotape.models import CorruptCassetteError, TapeNotFoundError
 
 __all__ = [
     "ShardAssignment",
@@ -75,6 +76,23 @@ def plan_suite_shards(
     encryption_key: str | bytes | None = None,
 ) -> SuiteShardPlan:
     """Partition cassette files into `total_shards` balanced buckets using LPT scheduling."""
+    return _plan_suite_shards(
+        directory,
+        total_shards=total_shards,
+        weight_by=weight_by,
+        encryption_key=encryption_key,
+        load_metrics=True,
+    )
+
+
+def _plan_suite_shards(
+    directory: Path | str,
+    *,
+    total_shards: int,
+    weight_by: str,
+    encryption_key: str | bytes | None,
+    load_metrics: bool,
+) -> SuiteShardPlan:
     ts_obj: object = total_shards
     if isinstance(ts_obj, bool) or not isinstance(ts_obj, int) or ts_obj < 1:
         raise ValueError(f"total_shards must be an integer >= 1, got {total_shards!r}.")
@@ -94,6 +112,17 @@ def plan_suite_shards(
     entries: list[tuple[float, str, int, float]] = []
     for fpath in files:
         rel = fpath.relative_to(root).as_posix()
+        if norm_weight == "bytes" and not load_metrics:
+            try:
+                info = fpath.stat()
+            except FileNotFoundError as exc:
+                raise TapeNotFoundError(f"Cassette not found: {fpath}") from exc
+            except OSError as exc:
+                raise CorruptCassetteError(f"Cannot stat cassette: {fpath}") from exc
+            if not stat.S_ISREG(info.st_mode):
+                raise CorruptCassetteError(f"Cassette is not a regular file: {fpath}")
+            entries.append((float(info.st_size), rel, 0, 0.0))
+            continue
         cas = Cassette.load(fpath, encryption_key=encryption_key)
         inter_cnt = len(cas.interactions)
         lat_sum = sum(max(0.0, float(i.latency_ms)) for i in cas.interactions)
@@ -166,13 +195,18 @@ def select_shard_files(
     weight_by: str = "interactions",
     encryption_key: str | bytes | None = None,
 ) -> list[Path]:
-    """Return resolved cassette Paths assigned to shard `K/N` (1-indexed)."""
+    """Return cassette paths assigned to shard `K/N` (1-indexed).
+
+    Byte weighting uses file sizes without validating cassette contents.
+    Full reports and replay still load and validate cassettes.
+    """
     k, n = _parse_shard_spec(shard_spec)
-    plan = plan_suite_shards(
+    plan = _plan_suite_shards(
         directory,
         total_shards=n,
         weight_by=weight_by,
         encryption_key=encryption_key,
+        load_metrics=False,
     )
     root = Path(directory)
     return [root / rel for rel in plan.shards[k - 1].files]
